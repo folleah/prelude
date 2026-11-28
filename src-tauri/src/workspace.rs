@@ -17,7 +17,7 @@ pub struct ProjectYaml {
     pub(crate) hook_checks: Vec<crate::ai_plan::PlannedHook>,
     schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    title: Option<String>,
+    pub(crate) title: Option<String>,
     pub(crate) description: String,
     pub(crate) plan: Plan,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,6 +72,8 @@ struct GenerationInput {
     prompt: String,
     answers: Vec<[String; 2]>,
     use_defaults: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository_analysis: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_plan: Option<Plan>,
 }

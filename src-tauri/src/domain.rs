@@ -53,6 +53,8 @@ pub struct RegistryEntry {
     pub model: Option<Model>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_skill_aliases: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

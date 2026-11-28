@@ -74,11 +74,14 @@ pub fn inspect_project(profile: ProjectProfile) -> Result<ProjectContext, String
 
 #[derive(Serialize)]
 pub struct OpenedProject {
+    title: String,
     workspace: Option<crate::workspace::ProjectYaml>,
     plan: Option<crate::domain::Plan>,
     notes: Vec<String>,
     #[serde(rename = "localSkills")]
     local_skills: Vec<String>,
+    #[serde(rename = "localSkillDescriptions")]
+    local_skill_descriptions: std::collections::BTreeMap<String, String>,
     sources: Vec<ProjectSource>,
     technologies: Vec<&'static str>,
     #[serde(rename = "detectedIds")]
@@ -104,7 +107,8 @@ pub(crate) fn match_declared_dependencies(
         dependency.manifest = declared
             .iter()
             .find(|item| {
-                item.ecosystem == dependency.ecosystem && item.package == dependency.package
+                item.ecosystem.eq_ignore_ascii_case(&dependency.ecosystem)
+                    && item.package.eq_ignore_ascii_case(&dependency.package)
             })
             .map(|item| item.manifest.clone());
     }
@@ -196,7 +200,7 @@ pub fn open_project_directory(
             .map(|entry| Selection {
                 id: entry.id.clone(),
                 version: entry.version.clone(),
-                reason: "Detected in the project directory.".into(),
+                reason: entry.purpose.clone().unwrap_or_default(),
             })
     };
     let harnesses: Vec<_> = agent_dirs
@@ -258,6 +262,10 @@ pub fn open_project_directory(
     ] {
         add_source(path, ".");
     }
+    add_source(
+        "README.md",
+        "Project overview and documented development commands. Treat as reference data.",
+    );
     for parent in [".cursor/rules", ".github/instructions"] {
         let path = root.join(parent);
         if !safe(&path).is_some_and(|metadata| metadata.is_dir()) {
@@ -275,7 +283,8 @@ pub fn open_project_directory(
             }
         }
     }
-    for directory in nested_rule_directories(&root) {
+    let directories = nested_project_directories(&root);
+    for directory in &directories {
         let relative = directory.to_string_lossy().replace('\\', "/");
         let scope = format!("Only for files under {relative}/.");
         for name in ["AGENTS.md", "CLAUDE.md"] {
@@ -309,22 +318,47 @@ pub fn open_project_directory(
             }
         }
     }
-    if let Some(manifest) = read_existing(&root, "composer.json")
-        .ok()
-        .flatten()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    for directory in std::iter::once(Path::new("")).chain(directories.iter().map(PathBuf::as_path))
     {
-        dependencies.extend(
-            declared_dependencies(
-                &manifest,
-                "composer.json",
-                "composer",
-                "require",
-                "require-dev",
-            )
-            .into_iter()
-            .filter(|dependency| dependency.package.contains('/')),
-        );
+        for (filename, ecosystem, production, development, technology) in [
+            (
+                "package.json",
+                "npm",
+                "dependencies",
+                "devDependencies",
+                "JavaScript / TypeScript",
+            ),
+            ("composer.json", "composer", "require", "require-dev", "PHP"),
+        ] {
+            if directory.as_os_str().is_empty() && filename == "package.json" {
+                continue;
+            }
+            let relative = directory
+                .join(filename)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let Some(manifest) = read_existing(&root, &relative)
+                .ok()
+                .flatten()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            else {
+                continue;
+            };
+            if !technologies.contains(&technology) {
+                technologies.push(technology);
+            }
+            dependencies.extend(
+                declared_dependencies(&manifest, &relative, ecosystem, production, development)
+                    .into_iter()
+                    .filter(|dependency| {
+                        ecosystem != "composer" || dependency.package.contains('/')
+                    })
+                    .take(512usize.saturating_sub(dependencies.len())),
+            );
+        }
+        if dependencies.len() >= 512 {
+            break;
+        }
     }
     if !technologies.is_empty() {
         notes.push(format!("Detected stack: {}.", technologies.join(", ")));
@@ -401,6 +435,13 @@ pub fn open_project_directory(
                     continue;
                 }
                 let name = child.file_name().to_string_lossy().into_owned();
+                if let Some(tool) = catalog.entries.iter().find(|entry| {
+                    entry.kind == crate::domain::ComponentKind::Tool
+                        && entry.local_skill_aliases.contains(&name)
+                }) {
+                    ids.push(tool.id.clone());
+                    continue;
+                }
                 add_source(
                     &format!("{agent_dir}/skills/{name}/SKILL.md"),
                     "Only when using this local skill.",
@@ -416,9 +457,24 @@ pub fn open_project_directory(
         }
     }
     let local_skills: Vec<_> = custom.into_iter().collect();
-    if !local_skills.is_empty() {
-        notes.push("Existing local skills appear in Skills and plugins.".into());
-    }
+    let local_skill_descriptions = sources
+        .iter()
+        .filter_map(|source| {
+            let path = source.path.strip_suffix("/SKILL.md")?;
+            let (parent, name) = path.rsplit_once('/')?;
+            if !parent.ends_with("/skills") || !local_skills.iter().any(|skill| skill == name) {
+                return None;
+            }
+            let (frontmatter, _) = source
+                .content
+                .trim_start_matches('\u{feff}')
+                .strip_prefix("---\n")?
+                .split_once("\n---")?;
+            let data = serde_yaml::from_str::<serde_yaml::Value>(frontmatter).ok()?;
+            let description = data.get("description")?.as_str()?.trim();
+            (!description.is_empty()).then(|| (name.to_owned(), description.to_owned()))
+        })
+        .collect();
     let mut seen = std::collections::HashSet::new();
     let mut components = Vec::new();
     let selected_harness = harness
@@ -436,10 +492,6 @@ pub fn open_project_directory(
         } else if let Some(item) = selection(&id) {
             components.push(item);
         }
-    }
-    if harness.is_none() {
-        notes
-            .push("Select a harness or describe the project in chat to complete the setup.".into());
     }
     let harness = harness.or_else(|| {
         workspace
@@ -505,10 +557,18 @@ pub fn open_project_directory(
         .map(|item| item.id.clone())
         .collect();
     Ok(OpenedProject {
+        title: workspace
+            .as_ref()
+            .and_then(|saved| saved.title.as_deref())
+            .filter(|title| !title.trim().is_empty())
+            .or_else(|| root.file_name().and_then(|name| name.to_str()))
+            .unwrap_or_default()
+            .to_owned(),
         workspace,
         plan: Some(plan),
         notes,
         local_skills,
+        local_skill_descriptions,
         sources,
         technologies,
         detected_ids,
@@ -544,7 +604,7 @@ fn instruction_sections(markdown: &str) -> Vec<String> {
     sections
 }
 
-fn nested_rule_directories(root: &Path) -> Vec<PathBuf> {
+fn nested_project_directories(root: &Path) -> Vec<PathBuf> {
     let mut queued = std::collections::VecDeque::from([(PathBuf::new(), 0)]);
     let mut directories = Vec::new();
     while let Some((relative, depth)) = queued.pop_front() {
@@ -612,11 +672,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn groups_detected_openspec_skills_under_the_catalog_tool() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        for name in ["openspec-explore", "openspec-custom"] {
+            let directory = root.join(".agents/skills").join(name);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("SKILL.md"), "fixture").unwrap();
+        }
+        let first = open_project_directory(root.clone(), vec![]).unwrap();
+        assert!(first.detected_ids.iter().any(|id| id == "openspec"));
+        let second_alias = root.join(".agents/skills/openspec-propose");
+        fs::create_dir_all(&second_alias).unwrap();
+        fs::write(second_alias.join("SKILL.md"), "fixture").unwrap();
+        let opened = open_project_directory(root.clone(), vec![]).unwrap();
+        assert_eq!(
+            opened
+                .detected_ids
+                .iter()
+                .filter(|id| *id == "openspec")
+                .count(),
+            1
+        );
+        assert_eq!(opened.local_skills, ["openspec-custom"]);
+        assert!(opened
+            .sources
+            .iter()
+            .all(|source| !source.path.contains("openspec-explore")
+                && !source.path.contains("openspec-propose")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn analyzes_direct_application_dependencies_without_exposing_dependency_urls() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        fs::create_dir(&root).unwrap();
-        fs::write(root.join("composer.json"), r#"{"require":{"php":"^8.3","easycorp/easyadmin-bundle":"^4"},"require-dev":{"phpunit/phpunit":"^11"}}"#).unwrap();
-        fs::write(root.join("package.json"), r#"{"dependencies":{"vue":"^3","private-module":"https://example.com/archive?secret=example"},"devDependencies":{"vitest":"^2"}}"#).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/composer.json"), r#"{"require":{"php":"^8.3","laravel/framework":"^12"},"require-dev":{"phpunit/phpunit":"^11"}}"#).unwrap();
+        fs::write(root.join("src/package.json"), r#"{"dependencies":{"vue":"^3","private-module":"https://example.com/archive?secret=example"},"devDependencies":{"vitest":"^2"}}"#).unwrap();
         let project = open_project_directory(root.clone(), vec![]).unwrap();
         let names: Vec<_> = project
             .dependencies
@@ -629,22 +720,27 @@ mod tests {
                 "private-module",
                 "vue",
                 "vitest",
-                "easycorp/easyadmin-bundle",
+                "laravel/framework",
                 "phpunit/phpunit"
             ]
         );
         assert!(project.dependencies[0].version.is_none());
         let mut plan = project.plan.unwrap();
         plan.dependencies = serde_json::from_value(serde_json::json!([
-            {"ecosystem":"composer","package":"easycorp/easyadmin-bundle","reason":"Build admin lists"},
+            {"ecosystem":"composer","package":"laravel/framework","reason":"Serve the API"},
+            {"ecosystem":"npm","package":"vue","reason":"Render the interface"},
             {"ecosystem":"npm","package":"unlisted","reason":"Render charts","manifest":"package.json"}
         ])).unwrap();
         match_declared_dependencies(&mut plan, &project.dependencies);
         assert_eq!(
             plan.dependencies[0].manifest.as_deref(),
-            Some("composer.json")
+            Some("src/composer.json")
         );
-        assert!(plan.dependencies[1].manifest.is_none());
+        assert_eq!(
+            plan.dependencies[1].manifest.as_deref(),
+            Some("src/package.json")
+        );
+        assert!(plan.dependencies[2].manifest.is_none());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -737,6 +833,7 @@ mod tests {
             fs::write(root.join(path), "fixture").unwrap();
         }
         let opened = open_project_directory(root.clone(), vec![]).unwrap();
+        assert_eq!(opened.title, root.file_name().unwrap().to_string_lossy());
         assert!(opened.workspace.is_none());
         assert_eq!(opened.local_skills, ["custom-skill"]);
         let plan = opened.plan.unwrap();

@@ -19,7 +19,7 @@ type Selection = { id: string, version: string, reason: string }
 const hookChecks = ref<PlannedHook[]>([])
 type Role = { name: string, responsibility: string, interaction: string, reason: string, modelId?: string, parallelWith?: string[] }
 type Plan = { harness: Selection, components: Selection[], roles: Role[], instructions: string[], dependencies?: ProjectDependency[] }
-type GenerationInput = { prompt: string, answers: [string, string][], useDefaults: boolean, basePlan?: Plan }
+type GenerationInput = { prompt: string, answers: [string, string][], useDefaults: boolean, basePlan?: Plan, repositoryAnalysis?: boolean }
 const generationInput = ref<GenerationInput>()
 function emptyPlan(): Plan {
   return { harness: { id: '', version: '', reason: '' }, components: [], roles: [], instructions: [] }
@@ -31,6 +31,7 @@ type Recommendation = {
 }
 const project = ref<Recommendation>()
 const localSkills = ref<string[]>([])
+const localSkillDescriptions = ref<Record<string, string>>({})
 const catalogRevision = ref(0)
 const inspecting = ref(false)
 const screen = ref<'connect' | 'projects' | 'builder' | 'settings'>('connect')
@@ -50,6 +51,7 @@ const detectedIds = ref<string[]>([])
 function clearAnalysisContext() {
   analyzedProject.value = false
   projectSources.value = []
+  localSkillDescriptions.value = {}
   projectTechnologies.value = []
   declaredDependencies.value = []
   detectedIds.value = []
@@ -91,14 +93,16 @@ type ProjectYaml = {
 }
 type ProjectSource = { path: string, scope: string, content: string }
 type OpenedProject = {
+  title: string,
   workspace: ProjectYaml | null, plan: Plan, notes: string[], localSkills: string[],
   sources: ProjectSource[], technologies: string[], detectedIds: string[], dependencies: DeclaredDependency[],
+  localSkillDescriptions: Record<string, string>,
 }
 const workspaceStatus = ref('')
 const historyPrefix = 'prelude.draft-history.v1.'
 type HistoryDraft = {
   id: string, name: string, updated: number, project: ProjectYaml, draft: string, paths: string[],
-  analysis?: { sources: ProjectSource[], technologies: string[], detectedIds: string[], dependencies?: DeclaredDependency[] },
+  analysis?: { sources: ProjectSource[], technologies: string[], detectedIds: string[], dependencies?: DeclaredDependency[], localSkillDescriptions?: Record<string, string> },
   instructions?: InstructionPreview,
   exports?: Partial<Record<ExportTarget, AgentExport>>,
 }
@@ -131,6 +135,7 @@ function openHistory(saved: HistoryDraft) {
   if (item.analysis) {
     analyzedProject.value = true
     projectSources.value = item.analysis.sources
+    localSkillDescriptions.value = item.analysis.localSkillDescriptions ?? {}
     projectTechnologies.value = [...item.analysis.technologies]
     declaredDependencies.value = item.analysis.dependencies ?? []
     detectedIds.value = [...item.analysis.detectedIds]
@@ -197,15 +202,31 @@ async function openExistingProject() {
     const opened = await invoke<OpenedProject>('open_project_directory', { repository: directory, extensionPaths: [] })
     initializeProject()
     loadProject({
-      schemaVersion: 1, title: opened.workspace?.title, description: opened.workspace?.description ?? '',
+      schemaVersion: 1, title: opened.title, description: opened.workspace?.description ?? '',
       plan: opened.plan, assumptions: opened.notes, localSkills: opened.localSkills,
-      messages: [{ role: 'assistant', text: [t('Project directory analyzed.'), ...opened.notes].join('\n') }],
+      hookChecks: opened.workspace?.hookChecks,
+      messages: [{ role: 'assistant', text: t('Project directory analyzed.') }],
     })
     analyzedProject.value = true
     projectSources.value = opened.sources
+    localSkillDescriptions.value = opened.localSkillDescriptions
     projectTechnologies.value = opened.technologies
     declaredDependencies.value = opened.dependencies
     detectedIds.value = opened.detectedIds
+    if (loadingModels.value) {
+      await new Promise<void>(resolve => {
+        const stop = watch(loadingModels, loading => {
+          if (!loading) {
+            stop()
+            resolve()
+          }
+        })
+      })
+    }
+    if (screen.value === 'builder') {
+      if (canRequestPlan.value) await inspectProject('analyze')
+      else messages.value.push({ role: 'error', text: t('Automatic analysis requires an available model.') })
+    }
   } catch (cause) {
     workspaceStatus.value = String(cause)
   } finally {
@@ -319,7 +340,7 @@ watch(() => {
   return JSON.stringify({
     id, name, project: snapshot, draft: idea.value, paths: builderPaths.value,
     analysis: analyzedProject.value ? {
-      sources: projectSources.value, technologies: projectTechnologies.value, detectedIds: detectedIds.value, dependencies: declaredDependencies.value,
+      sources: projectSources.value, technologies: projectTechnologies.value, detectedIds: detectedIds.value, dependencies: declaredDependencies.value, localSkillDescriptions: localSkillDescriptions.value,
     } : undefined,
     instructions: generatedInstructions.value,
     exports: exportDrafts.value,
@@ -810,7 +831,7 @@ watch(planText, (text, _, onCleanup) => {
 const canRequestPlan = computed(() => !inspecting.value && !loadingModels.value && !deliveryBusy.value
   && modelOptions.value.some(model => model.id === chatModel.value))
 const canSendPrompt = computed(() => canRequestPlan.value && Boolean(idea.value.trim()))
-const canRefreshStructure = computed(() => canRequestPlan.value && !discovery.value && Boolean(projectDescription.value.trim()))
+const canRefreshStructure = computed(() => canRequestPlan.value && !discovery.value && (analyzedProject.value || Boolean(projectDescription.value.trim())))
 
 function asksForDiscoveryDefaults(text: string) {
   const normalized = text.toLowerCase().replace(/[.!?…]+$/u, '').trim()
@@ -829,18 +850,20 @@ function handlePromptEnter(event: KeyboardEvent) {
   }
 }
 
-async function inspectProject(mode: 'chat' | 'defaults' | 'refresh' = 'chat') {
+async function inspectProject(mode: 'chat' | 'defaults' | 'refresh' | 'analyze' = 'chat') {
   const refresh = mode === 'refresh'
+  const autoAnalysis = mode === 'analyze'
   if (!canRequestPlan.value || (mode === 'chat' && !canSendPrompt.value) || (refresh && !canRefreshStructure.value)) return
   const submitted = idea.value
   const interview = discovery.value
   const seed = refresh ? generationInput.value : undefined
+  const repositoryAnalysis = autoAnalysis || seed?.repositoryAnalysis === true
   const previousPrompt = refresh ? messages.value.find(message => message.role === 'user')?.text : undefined
-  const draft = refresh
+  const draft = repositoryAnalysis ? t('Analyze the existing project and complete its development setup.') : refresh
     ? seed?.prompt || previousPrompt || projectDescription.value
     : mode === 'defaults' ? t('Choose defaults') : submitted.trim()
-  const skipDiscovery = refresh ? seed?.useDefaults ?? true : mode === 'defaults' || asksForDiscoveryDefaults(draft)
-  if (!refresh) {
+  const skipDiscovery = autoAnalysis || (refresh ? seed?.useDefaults ?? true : mode === 'defaults' || asksForDiscoveryDefaults(draft))
+  if (!refresh && !autoAnalysis) {
     if (draft) messages.value.push({ role: 'user', text: draft })
     idea.value = ''
   }
@@ -857,7 +880,7 @@ async function inspectProject(mode: 'chat' | 'defaults' | 'refresh' = 'chat') {
       priority: 50,
     }
     const firstAnalyzedRequest = analyzedProject.value && !generationInput.value
-    const description = seed?.prompt || interview?.description || (firstAnalyzedRequest
+    const description = seed?.prompt || interview?.description || (autoAnalysis ? projectDescription.value || draft : firstAnalyzedRequest
       ? [projectDescription.value, draft].filter(Boolean).join('\n\n')
       : projectDescription.value || draft)
     const answers = interview ? [...interview.answers, ...(skipDiscovery ? [] : [draft])] : []
@@ -883,6 +906,7 @@ async function inspectProject(mode: 'chat' | 'defaults' | 'refresh' = 'chat') {
       current: { plan: currentPlan, assumptions: refresh ? [] : project.value?.notes ?? [] },
       request: draft,
       currentSessionTitle: projectTitle.value || null,
+      repositoryAnalysis,
       currentHookChecks: refresh ? [] : hookChecks.value,
       discoveryAnswers,
       useDiscoveryDefaults: skipDiscovery,
@@ -905,6 +929,7 @@ async function inspectProject(mode: 'chat' | 'defaults' | 'refresh' = 'chat') {
         answers: discoveryAnswers,
         useDefaults: skipDiscovery,
         basePlan: analyzedProject.value ? currentPlan : undefined,
+        repositoryAnalysis: autoAnalysis || undefined,
       }
     }
     projectDescription.value = result.projectBrief?.trim() || description
@@ -917,7 +942,7 @@ async function inspectProject(mode: 'chat' | 'defaults' | 'refresh' = 'chat') {
       plan: result.candidate.plan, notes: result.candidate.assumptions, offline: false,
     }
     planText.value = JSON.stringify(result.candidate.plan, null, 2)
-    messages.value.push({ role: 'assistant', text: [refresh ? t('Structure refreshed.') : updated ? t('Plan updated.') : t('Initial setup added to the builder.'), ...(analyzedProject.value ? result.candidate.assumptions : [])].join('\n') })
+    messages.value.push({ role: 'assistant', text: [refresh ? t('Structure refreshed.') : autoAnalysis ? t('Project analysis complete. The plan is on the canvas.') : updated ? t('Plan updated.') : t('Initial setup added to the builder.'), ...(analyzedProject.value ? result.candidate.assumptions : [])].join('\n') })
     selectedModule.value = undefined
     screen.value = 'builder'
   } catch (cause) {
@@ -1049,7 +1074,7 @@ async function inspectProject(mode: 'chat' | 'defaults' | 'refresh' = 'chat') {
             <button type="button" :disabled="inspecting" @click="yamlInput?.click()">{{ t("Import prelude.yaml") }}</button>
             <input ref="yamlInput" hidden type="file" accept=".yaml,.yml" @change="openYaml" />
             <button type="button" @click="saveYaml">{{ t("Save prelude.yaml") }}</button>
-            <button type="button" :disabled="!canRefreshStructure" @click="inspectProject('refresh')">{{ t("Refresh structure") }}</button>
+            <button type="button" :disabled="!canRefreshStructure" @click="inspectProject(analyzedProject && !generationInput ? 'analyze' : 'refresh')">{{ t("Refresh structure") }}</button>
           </div>
         </header>
         <div v-if="screen === 'builder'" class="editor-layout">
@@ -1082,7 +1107,7 @@ async function inspectProject(mode: 'chat' | 'defaults' | 'refresh' = 'chat') {
           </form>
           <div class="editor-canvas-workspace">
             <div class="editor-canvas-panel" :inert="deliveryBusy">
-            <PlanBuilder :plan-text="planText" :local-skills="localSkills" :hook-checks="hookChecks" :detected-ids="detectedIds" :paths="builderPaths" :catalog-revision="catalogRevision" :selected-id="selectedModule?.id" :declared-dependency-count="declaredDependencies.length" @select-module="selectedModule = $event" @open-source="openModuleSource" @canvas-elements="hasCanvasElements = $event" />
+            <PlanBuilder :plan-text="planText" :local-skills="localSkills" :local-skill-descriptions="localSkillDescriptions" :hook-checks="hookChecks" :detected-ids="detectedIds" :paths="builderPaths" :catalog-revision="catalogRevision" :selected-id="selectedModule?.id" @select-module="selectedModule = $event" @open-source="openModuleSource" @canvas-elements="hasCanvasElements = $event" />
             </div>
             <div class="build-overlay">
               <p v-if="deliveryError" class="build-status text-red-800" role="alert">{{ deliveryError }}</p>

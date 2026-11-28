@@ -28,7 +28,7 @@ const emit = defineEmits<{
   canvasElements: [visible: boolean]
   selectModule: [value: { id: string, name: string, version: string, reason: string, purpose?: string, source?: string, requires?: string[], conflicts?: string[], model?: string, interaction?: string, parallelWith?: string[] } | undefined]
 }>()
-const props = defineProps<{ planText: string, paths: string[], selectedId?: string, localSkills?: string[], hookChecks: PlannedHook[], detectedIds?: string[], catalogRevision: number, declaredDependencyCount: number }>()
+const props = defineProps<{ planText: string, paths: string[], selectedId?: string, localSkills?: string[], localSkillDescriptions: Record<string, string>, hookChecks: PlannedHook[], detectedIds?: string[], catalogRevision: number }>()
 const entries = ref<Entry[]>([])
 const installedIds = ref(new Set<string>())
 const plan = computed<Plan | undefined>(() => {
@@ -111,7 +111,8 @@ watch(computed(() => Boolean(props.hookChecks.length || props.localSkills?.lengt
 
 function selectModule(item: Selection) {
   const entry = byId.value.get(item.id)
-  emit('selectModule', { ...item, name: entry?.name ?? item.id, purpose: entry?.purpose, source: entry?.source, requires: entry?.requires, conflicts: entry?.conflicts })
+  const reason = item.reason === 'Detected in the project directory.' ? entry?.purpose ?? '' : item.reason
+  emit('selectModule', { ...item, reason, name: entry?.name ?? item.id, purpose: entry?.purpose, source: entry?.source, requires: entry?.requires, conflicts: entry?.conflicts })
 }
 
 function clearCanvasSelection(event: MouseEvent) {
@@ -163,7 +164,7 @@ function showDependency(dependency: ProjectDependency, index: number) {
       <template v-if="zone.key === 'skill'">
         <article v-for="name in localSkills" :key="name" class="module-card">
           <button type="button" class="card-title" :aria-pressed="selectedId === 'local:' + name"
-            @click="emit('selectModule', { id: 'local:' + name, name, version: '', reason: 'Existing local skill. Its files stay in the project directory.' })">
+            @click="emit('selectModule', { id: 'local:' + name, name, version: '', reason: localSkillDescriptions[name] || '' })">
             <Puzzle :size="16" aria-hidden="true" />{{ name }}
           </button>
           <small class="installed-label">{{ t('Found in project') }}</small>
@@ -183,9 +184,6 @@ function showDependency(dependency: ProjectDependency, index: number) {
           </button>
           <small class="installed-label">{{ t(dependency.manifest ? 'Declared in project' : 'Proposed') }}</small>
         </article>
-        <p v-if="!plan.dependencies?.length && declaredDependencyCount" class="installed-label">
-          {{ t('Detected direct dependencies: {count}. Describe the task to identify the relevant ones.', { count: declaredDependencyCount }) }}
-        </p>
       </template>
     </div>
     <aside v-if="zone.key === 'role' && sessionHintVisible" class="session-hint" :aria-label="t('Session management suggestion')">

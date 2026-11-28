@@ -438,10 +438,12 @@ fn catalog_tool(catalog: &Catalog) -> Value {
 
 fn planning_catalog_tool(catalog: &Catalog) -> Value {
     let mut tool = catalog_tool(catalog);
-    tool["description"] =
-        json!("List the local catalog and optionally search skills.sh for a missing capability.");
-    tool["parameters"]["properties"]["skillQuery"] = json!({
-        "type": "string", "description": "Optional short generic skill search, for example FastAPI integration testing."
+    tool["description"] = json!("List the local catalog and optionally search skills.sh using separate public keywords for the domain, stack, and task.");
+    tool["parameters"]["properties"]["skillQueries"] = json!({
+        "type": "array",
+        "maxItems": crate::skill_catalog::MAX_SKILL_QUERIES,
+        "items": {"type": "string", "maxLength": 100},
+        "description": "Optional independent searches for the broad domain, the technology, and a specific task. Do not combine them into a single phrase."
     });
     tool
 }
@@ -455,17 +457,34 @@ async fn planning_catalog(
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Arguments {
         skill_query: Option<String>,
+        skill_queries: Option<Vec<String>>,
     }
     let arguments: Arguments =
         serde_json::from_str(arguments).map_err(|_| "Invalid arguments for the catalog call.")?;
     let local = read_catalog(catalog, name, "{}")?;
-    let Some(query) = arguments.skill_query else {
+    let queries = arguments
+        .skill_queries
+        .unwrap_or_else(|| arguments.skill_query.into_iter().collect());
+    if queries.is_empty() {
         return Ok((local, Vec::new()));
-    };
-    let matches = match crate::skill_catalog::search_skills(&query).await {
-        Ok(matches) => matches,
-        Err(_) => return Ok((json!({"localCatalog": serde_json::from_str::<Value>(&local).map_err(|e| e.to_string())?, "skillSearch": "Search unavailable. Continue with the local catalog."}).to_string(), Vec::new())),
-    };
+    }
+    let queries =
+        match crate::skill_catalog::normalize_search_queries(queries) {
+            Ok(queries) => queries,
+            Err(error) => return Ok((
+                json!({
+                    "catalog": serde_json::from_str::<Value>(&local).map_err(|e| e.to_string())?,
+                    "skillSearch": [],
+                    "skillSearchStatus": error,
+                })
+                .to_string(),
+                Vec::new(),
+            )),
+        };
+    let query_count = queries.len();
+    let (matches, unavailable) = crate::skill_catalog::search_skills(queries)
+        .await
+        .unwrap_or_else(|_| (Vec::new(), query_count));
     let mut results = Vec::new();
     for skill in &matches {
         if !catalog
@@ -480,6 +499,7 @@ async fn planning_catalog(
     Ok((json!({
         "catalog": serde_json::from_str::<Value>(&read_catalog(catalog, name, "{}")?).map_err(|e| e.to_string())?,
         "skillSearch": results,
+        "skillSearchStatus": if unavailable == 0 { "complete" } else if unavailable == query_count { "unavailable" } else { "partial" },
     }).to_string(), matches))
 }
 
@@ -940,6 +960,7 @@ pub async fn request_plan(
     current: AiPlan,
     request: String,
     current_session_title: Option<String>,
+    repository_analysis: Option<bool>,
     current_hook_checks: Option<Vec<crate::ai_plan::PlannedHook>>,
     discovery_answers: Option<Vec<[String; 2]>>,
     project_sources: Option<Vec<crate::project::ProjectSource>>,
@@ -969,6 +990,7 @@ pub async fn request_plan(
     .map_err(|e| e.to_string())?;
     let data = json!({"idea": profile.idea, "request": request, "currentPreludeYaml": current_yaml,
         "currentSessionTitle": current_session_title,
+        "repositoryAnalysis": repository_analysis.unwrap_or(false),
         "currentHookChecks": current_hook_checks,
         "discoveryAnswers": discovery_answers,
         "useDiscoveryDefaults": use_discovery_defaults.unwrap_or(false),

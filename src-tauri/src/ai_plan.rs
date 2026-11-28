@@ -66,6 +66,10 @@ enum PlanOperation {
     RemoveComponent {
         id: String,
     },
+    UpdateSelectionReason {
+        id: String,
+        reason: String,
+    },
     AddRole {
         role: Role,
     },
@@ -142,6 +146,17 @@ fn apply_operation(
     catalog: &Catalog,
 ) -> Result<(), String> {
     match operation {
+        PlanOperation::UpdateSelectionReason { id, reason } => {
+            let reason = reason.trim();
+            if reason.is_empty() {
+                return Err("Provide a description for the selected module.".into());
+            }
+            let selection = std::iter::once(&mut plan.harness)
+                .chain(&mut plan.components)
+                .find(|item| item.id == id)
+                .ok_or("The module is not in the plan.")?;
+            selection.reason = reason.into();
+        }
         PlanOperation::SetDependency { mut dependency } => {
             dependency.manifest = None;
             if let Some(current) = plan.dependencies.iter_mut().find(|item| {

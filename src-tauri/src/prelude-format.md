@@ -12,6 +12,8 @@ Return one plain YAML document in block style, without Markdown fences, JSON, an
 
 When currentSessionTitle is missing or empty, include sessionTitle in the same YAML response. Write a short noun phrase in the language of the project request that names the project and its distinctive purpose. Aim for two to six words and at most 64 characters. Use plain text with no punctuation at the end, credentials, machine-local paths, or copied opening phrases from the request. Omit sessionTitle for an already named session.
 
+When repositoryAnalysis is true, return projectBrief even if the scanned plan already includes a harness. Describe the existing project and distinguish verified details from assumptions.
+
 For an initial plan, include projectBrief as a YAML block string (use |). Turn the idea, the request, any discoveryAnswers (each pair is a question and its answer), and relevant observed project facts into a coherent standalone description. Write in the language of the project brief or request. Explain the goal, its intended users when known, the core scenarios and scope, and the requirements and constraints that matter to development. Use concise prose and Markdown lists where useful. Preserve user decisions, combine overlapping details, and omit irrelevant or unknown categories. Label material assumptions and open decisions explicitly. Do not reproduce the interview or present inferred features as requirements. Do not include credentials or machine-local paths. On later turns, treat idea as the existing brief and return projectBrief only when the project scope or requirements change or when the old brief still contains a raw interview. Tool, role and dependency changes alone do not require a new brief.
 
     operations:
@@ -35,6 +37,7 @@ On later turns omit hookChecks to preserve it, or provide its complete new list.
 
 - setHarness or addComponent: id, optional reason.
 - removeComponent: id.
+- updateSelectionReason: id of the active harness or of an existing component, and a nonempty reason describing its purpose in this project. Preserve its selection and version.
 - addRole: role containing name, responsibility, interaction, reason, optional modelId and parallelWith.
 - updateRole: name identifies the role. Include only fields to change from newName, responsibility, interaction, reason, modelId, and parallelWith.
 - removeRole: name.

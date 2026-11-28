@@ -135,6 +135,13 @@
   harnessVersions: {}
 - schemaVersion: 1
   id: openspec
+  localSkillAliases:
+    - openspec-apply-change
+    - openspec-archive-change
+    - openspec-explore
+    - openspec-propose
+    - openspec-sync-specs
+    - openspec-update-change
   setupDocs: https://github.com/Fission-AI/OpenSpec
   purpose: Creates specifications and tasks
   categories: [specification, free-tool]

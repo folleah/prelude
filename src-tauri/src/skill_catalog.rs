@@ -183,24 +183,37 @@ impl DiscoveredSkill {
     }
 }
 
-pub(crate) async fn search_skills(query: &str) -> Result<Vec<DiscoveredSkill>, String> {
-    let query = query.trim();
-    if query.is_empty() || query.chars().count() > 100 || query.chars().any(char::is_control) {
-        return Err("Use a short skill search query of up to 100 characters.".into());
+pub(crate) const MAX_SKILL_QUERIES: usize = 3;
+
+pub(crate) fn normalize_search_queries(queries: Vec<String>) -> Result<Vec<String>, String> {
+    if queries.len() > MAX_SKILL_QUERIES {
+        return Err("Use no more than three skill search queries.".into());
     }
-    let client = crate::network::client()
-        .user_agent("Prelude/0.1 skill catalog")
-        .timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| error.to_string())?;
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::new();
+    for query in queries {
+        if query.chars().any(char::is_control) {
+            return Err("Use a short skill search query without control characters.".into());
+        }
+        let query = query.split_whitespace().collect::<Vec<_>>().join(" ");
+        if query.is_empty() || query.chars().count() > 100 {
+            return Err("Use a short skill search query of up to 100 characters.".into());
+        }
+        if seen.insert(query.to_lowercase()) {
+            normalized.push(query);
+        }
+    }
+    Ok(normalized)
+}
+
+async fn search_hits(client: &Client, query: &str) -> Result<Vec<SearchHit>, String> {
     let mut url = reqwest::Url::parse("https://skills.sh/api/search").expect("static URL");
     url.query_pairs_mut()
         .append_pair("q", query)
         .append_pair("limit", "8");
-    let mut hits = get::<SearchResults>(&client, url.to_string()).await?.skills;
+    let mut hits = get::<SearchResults>(client, url.to_string()).await?.skills;
     hits.sort_by_key(|hit| std::cmp::Reverse(hit.installs));
-    let jobs: Vec<_> = hits
+    Ok(hits
         .into_iter()
         .filter(|hit| {
             let valid_segment = |segment: &str| {
@@ -217,6 +230,59 @@ pub(crate) async fn search_skills(query: &str) -> Result<Vec<DiscoveredSkill>, S
                 && valid_segment(&hit.skill_id)
         })
         .take(5)
+        .collect())
+}
+
+fn merge_search_hits(groups: impl IntoIterator<Item = Vec<SearchHit>>) -> Vec<SearchHit> {
+    let mut unique = BTreeMap::<(String, String), SearchHit>::new();
+    for hit in groups.into_iter().flatten() {
+        let key = (
+            hit.source.to_ascii_lowercase(),
+            hit.skill_id.to_ascii_lowercase(),
+        );
+        match unique.entry(key) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(hit);
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry)
+                if hit.installs > entry.get().installs =>
+            {
+                entry.insert(hit);
+            }
+            _ => {}
+        }
+    }
+    let mut hits: Vec<_> = unique.into_values().collect();
+    hits.sort_by_key(|hit| std::cmp::Reverse(hit.installs));
+    hits
+}
+
+pub(crate) async fn search_skills(
+    queries: Vec<String>,
+) -> Result<(Vec<DiscoveredSkill>, usize), String> {
+    let client = crate::network::client()
+        .user_agent("Prelude/0.1 skill catalog")
+        .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| error.to_string())?;
+    let searches: Vec<_> = queries
+        .into_iter()
+        .map(|query| {
+            let client = client.clone();
+            tauri::async_runtime::spawn(async move { search_hits(&client, &query).await })
+        })
+        .collect();
+    let mut groups = Vec::new();
+    let mut unavailable = 0;
+    for search in searches {
+        match search.await {
+            Ok(Ok(hits)) => groups.push(hits),
+            _ => unavailable += 1,
+        }
+    }
+    let jobs: Vec<_> = merge_search_hits(groups)
+        .into_iter()
         .map(|hit| {
             let client = client.clone();
             tauri::async_runtime::spawn(async move {
@@ -241,7 +307,9 @@ pub(crate) async fn search_skills(query: &str) -> Result<Vec<DiscoveredSkill>, S
             matches.push(skill);
         }
     }
-    Ok(matches)
+    let mut seen = BTreeSet::new();
+    matches.retain(|skill| seen.insert(skill.entry.id.clone()));
+    Ok((matches, unavailable))
 }
 
 pub(crate) async fn remember_discovered(
@@ -300,6 +368,7 @@ fn cache_entry(source: &str, id: &str, skill: &Skill, current: bool) -> Registry
         delivery: None,
         model: None,
         project_tags: Vec::new(),
+        local_skill_aliases: Vec::new(),
     }
 }
 
@@ -713,6 +782,39 @@ pub async fn sync_skill_catalog(force: bool) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combines_domain_and_stack_searches_without_duplicate_skills() {
+        let queries = normalize_search_queries(vec![
+            "game development".into(),
+            "Unity".into(),
+            " GAME   development ".into(),
+        ])
+        .unwrap();
+        assert_eq!(queries, ["game development", "Unity"]);
+        assert!(normalize_search_queries(vec!["query".into(); 4]).is_err());
+        assert!(normalize_search_queries(vec!["bad\nquery".into()]).is_err());
+
+        let hit = |source: &str, skill_id: &str, installs| SearchHit {
+            source: source.into(),
+            skill_id: skill_id.into(),
+            installs,
+        };
+        let merged = merge_search_hits([
+            vec![
+                hit("example/skills", "unity", 9),
+                hit("example/skills", "prototyping", 4),
+            ],
+            vec![
+                hit("Example/Skills", "unity", 12),
+                hit("other/skills", "unity", 3),
+            ],
+        ]);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].installs, 12);
+        assert_eq!(merged[1].skill_id, "prototyping");
+        assert_eq!(merged[2].source, "other/skills");
+    }
 
     #[test]
     fn discovery_matches_the_skill_slug_in_a_nested_github_path() {
